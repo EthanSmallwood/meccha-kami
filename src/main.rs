@@ -1,0 +1,767 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod document;
+mod formatting;
+mod highlight;
+mod plugins;
+mod preview;
+mod settings;
+mod tables;
+mod theme;
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+use document::{Document, find_pages, is_markdown};
+use eframe::egui::{
+    self, Align, Button, Context, Frame, Id, Key, Layout, Margin, Modal, Modifiers, RichText,
+    ScrollArea, Sense, Stroke, TextEdit, Theme, Ui, ViewportBuilder, ViewportCommand, ViewportId,
+};
+use preview::{Preview, relative_url};
+
+fn main() {
+    let initial = std::env::args_os().nth(1).map(PathBuf::from);
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_title("Margin")
+            .with_inner_size([1340.0, 740.0])
+            .with_min_inner_size([810.0, 460.0]),
+        centered: true,
+        ..Default::default()
+    };
+    if let Err(error) = eframe::run_native(
+        "Margin",
+        options,
+        Box::new(|cc| {
+            theme::configure(&cc.egui_ctx);
+            Ok(Box::new(Editor::new(initial)))
+        }),
+    ) {
+        rfd::MessageDialog::new()
+            .set_title("Margin could not start")
+            .set_description(error.to_string())
+            .set_level(rfd::MessageLevel::Error)
+            .show();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Pane {
+    Editor,
+    Preview,
+}
+
+impl Pane {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Editor => "Markdown",
+            Self::Preview => "Live preview",
+        }
+    }
+
+    fn viewport(self) -> ViewportId {
+        ViewportId::from_hash_of(self.label())
+    }
+}
+
+struct Notice {
+    message: String,
+    error: bool,
+}
+
+struct Editor {
+    folder: PathBuf,
+    pages: Vec<PathBuf>,
+    documents: BTreeMap<PathBuf, Document>,
+    active: Option<PathBuf>,
+    filter: String,
+    pages_visible: bool,
+    preview: Preview,
+    plugins: plugins::Plugins,
+    split: f32,
+    preview_on_left: bool,
+    editor_out: bool,
+    preview_out: bool,
+    confirm_close: bool,
+    allow_close: bool,
+    notice: Option<Notice>,
+}
+
+impl Editor {
+    fn new(initial: Option<PathBuf>) -> Self {
+        let mut app = Self {
+            folder: PathBuf::new(),
+            pages: Vec::new(),
+            documents: BTreeMap::new(),
+            active: None,
+            filter: String::new(),
+            pages_visible: true,
+            preview: Preview::default(),
+            plugins: plugins::Plugins::new(),
+            split: 0.49,
+            preview_on_left: false,
+            editor_out: false,
+            preview_out: false,
+            confirm_close: false,
+            allow_close: false,
+            notice: None,
+        };
+        let initial = initial.or_else(|| {
+            let file = settings::path("startup-folder")?;
+            let folder = std::fs::read_to_string(file).ok()?;
+            let path = PathBuf::from(folder.trim());
+            path.is_dir().then_some(path)
+        });
+        if let Some(path) = initial {
+            match std::path::absolute(path) {
+                Ok(path) if path.is_file() && is_markdown(&path) => {
+                    if let Some(parent) = path.parent() {
+                        app.open_folder(parent.to_owned(), Some(path));
+                    }
+                }
+                Ok(path) => app.open_folder(path, None),
+                Err(error) => app.error(format!("Could not resolve startup path. {error}")),
+            }
+        }
+        app
+    }
+
+    fn open_folder(&mut self, folder: PathBuf, selected: Option<PathBuf>) {
+        match find_pages(&folder) {
+            Ok(pages) => {
+                self.folder = folder;
+                self.active = None;
+                self.filter.clear();
+                self.notice = None;
+                self.pages = pages;
+                if let Some(path) = selected.or_else(|| self.pages.first().cloned()) {
+                    self.select(path, None);
+                }
+            }
+            Err(error) => self.error(format!("Could not open {}. {error}", folder.display())),
+        }
+    }
+
+    fn browse(&mut self) {
+        let mut dialog = rfd::FileDialog::new().set_title("Open Markdown folder");
+        if self.folder.is_dir() {
+            dialog = dialog.set_directory(&self.folder);
+        }
+        if let Some(folder) = dialog.pick_folder() {
+            self.open_folder(folder, None);
+        }
+    }
+
+    fn select(&mut self, path: PathBuf, anchor: Option<String>) {
+        if self.active.as_ref() != Some(&path) {
+            if !self.documents.get(&path).is_some_and(Document::is_dirty) {
+                match Document::open(&path) {
+                    Ok(document) => {
+                        self.documents.insert(path.clone(), document);
+                    }
+                    Err(error) => {
+                        self.error(format!("Could not read {}. {error}", file_name(&path)));
+                        return;
+                    }
+                }
+            }
+            self.active = Some(path);
+            self.notice = None;
+        }
+        self.preview.go_to(anchor);
+    }
+
+    fn save(&mut self, path: &Path) -> bool {
+        let Some(document) = self.documents.get_mut(path) else {
+            return true;
+        };
+        if !document.is_dirty() {
+            return true;
+        }
+        match document.save(path) {
+            Ok(()) => {
+                self.notice = Some(Notice {
+                    message: format!("Saved {}", file_name(path)),
+                    error: false,
+                });
+                true
+            }
+            Err(error) => {
+                self.error(format!("Could not save {}. {error}", file_name(path)));
+                false
+            }
+        }
+    }
+
+    fn save_active(&mut self) {
+        if let Some(path) = self.active.clone() {
+            self.save(&path);
+        }
+    }
+
+    fn dirty_paths(&self) -> Vec<PathBuf> {
+        self.documents
+            .iter()
+            .filter(|(_, doc)| doc.is_dirty())
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    fn active_dirty(&self) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|path| self.documents.get(path))
+            .is_some_and(Document::is_dirty)
+    }
+
+    fn error(&mut self, message: String) {
+        self.notice = Some(Notice {
+            message,
+            error: true,
+        });
+    }
+
+    fn pop_out(&mut self, pane: Pane, value: bool) {
+        match pane {
+            Pane::Editor => self.editor_out = value,
+            Pane::Preview => self.preview_out = value,
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui) -> egui::Rangef {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Margin").size(21.0).strong());
+            ui.separator();
+            let pages_label = if self.pages_visible {
+                "Hide pages"
+            } else {
+                "Show pages"
+            };
+            if ui.button(pages_label).clicked() {
+                self.pages_visible = !self.pages_visible;
+            }
+            let (label, next) = match ui.ctx().theme() {
+                Theme::Dark => ("Light mode", Theme::Light),
+                Theme::Light => ("Dark mode", Theme::Dark),
+            };
+            if ui.button(label).clicked() {
+                let ctx = ui.ctx();
+                ctx.set_theme(next);
+                ctx.request_repaint();
+                for pane in [Pane::Editor, Pane::Preview] {
+                    ctx.request_repaint_of(pane.viewport());
+                }
+                if let Err(error) = theme::remember(next) {
+                    self.error(format!("Could not remember the theme. {error}"));
+                }
+            }
+            if ui.button("Open folder").on_hover_text("Ctrl+O").clicked() {
+                self.browse();
+            }
+            if ui
+                .add_enabled(self.active_dirty(), Button::new("Save"))
+                .on_hover_text("Ctrl+S")
+                .clicked()
+            {
+                self.save_active();
+            }
+            if ui.button("Plugins").clicked() {
+                self.plugins.open();
+            }
+            let available = ui.available_rect_before_wrap();
+            // Keep enough toolbar space for the swap control even with a long filename.
+            let title_width = (available.width() - 48.0).max(0.0);
+            let end = ui
+                .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.set_max_width(title_width);
+                    if let Some(path) = &self.active {
+                        let label = format!(
+                            "{}{}",
+                            file_name(path),
+                            if self.active_dirty() {
+                                "  • Unsaved"
+                            } else {
+                                ""
+                            }
+                        );
+                        return ui
+                            .add(egui::Label::new(RichText::new(label).strong()).truncate())
+                            .on_hover_text(path.display().to_string())
+                            .rect
+                            .left()
+                            - ui.spacing().item_spacing.x;
+                    }
+                    available.right()
+                })
+                .inner;
+            egui::Rangef::new(available.left(), end)
+        })
+        .inner
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("Pages").size(18.0).strong());
+        if !self.folder.as_os_str().is_empty() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(file_name(&self.folder))
+                        .small()
+                        .color(ui.visuals().weak_text_color()),
+                )
+                .truncate(),
+            )
+            .on_hover_text(self.folder.display().to_string());
+        }
+        ui.add(
+            TextEdit::singleline(&mut self.filter)
+                .hint_text("Filter pages")
+                .desired_width(f32::INFINITY),
+        );
+        ui.separator();
+        let filter = self.filter.trim().to_lowercase();
+        let mut selection = None;
+        ScrollArea::vertical().id_salt("page-list").show(ui, |ui| {
+            let mut visible = 0;
+            for path in &self.pages {
+                let relative = path
+                    .strip_prefix(&self.folder)
+                    .unwrap_or(path)
+                    .to_string_lossy();
+                let name = relative
+                    .rsplit_once('.')
+                    .map_or(relative.as_ref(), |(name, _)| name);
+                let name = name.replace('-', " ");
+                if !name.to_lowercase().contains(&filter)
+                    && !relative.to_lowercase().contains(&filter)
+                {
+                    continue;
+                }
+                visible += 1;
+                let dirty = self.documents.get(path).is_some_and(Document::is_dirty);
+                let current = self.active.as_ref() == Some(path);
+                let label = if dirty { format!("{name}  •") } else { name };
+                let row = Button::selectable(current, label)
+                    .min_size(egui::vec2(ui.available_width(), 29.0))
+                    .truncate();
+                if ui
+                    .add(row)
+                    .on_hover_text(if dirty {
+                        format!("{relative} (unsaved)")
+                    } else {
+                        relative.into_owned()
+                    })
+                    .clicked()
+                {
+                    selection = Some(path.clone());
+                }
+            }
+            if visible == 0 {
+                let message = if self.pages.is_empty() {
+                    "No Markdown pages"
+                } else {
+                    "No matching pages"
+                };
+                ui.label(RichText::new(message).color(ui.visuals().weak_text_color()));
+            }
+        });
+        if let Some(path) = selection {
+            self.select(path, None);
+        }
+    }
+
+    fn status(&self, ui: &mut Ui) {
+        let dirty = self.documents.values().filter(|doc| doc.is_dirty()).count();
+        ui.horizontal(|ui| {
+            let message = self.notice.as_ref().map_or_else(
+                || format!("{} pages", self.pages.len()),
+                |notice| notice.message.clone(),
+            );
+            let colour = if self.notice.as_ref().is_some_and(|notice| notice.error) {
+                ui.visuals().warn_fg_color
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            ui.add(
+                egui::Label::new(RichText::new(message.clone()).small().color(colour)).truncate(),
+            )
+            .on_hover_text(message);
+            if dirty > 0 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{dirty} unsaved"))
+                            .small()
+                            .color(ui.visuals().warn_fg_color),
+                    );
+                });
+            }
+        });
+    }
+
+    fn workspace(&mut self, ui: &mut Ui, toolbar_gap: egui::Rect) {
+        if self.active.is_none() {
+            ui.centered_and_justified(|ui| {
+                ui.label("Open a folder and select a Markdown page to start editing.");
+            });
+            return;
+        }
+        match (self.editor_out, self.preview_out) {
+            (false, false) => {
+                let rect = ui.available_rect_before_wrap();
+                let start = rect.left();
+                let usable_width = (rect.width() - 9.0).max(1.0);
+                let divide = start + usable_width * self.split;
+                let gutter = egui::Rect::from_min_max(
+                    egui::pos2(divide, rect.top()),
+                    egui::pos2(divide + 9.0, rect.bottom()),
+                );
+                self.swap_button(ui, toolbar_gap, gutter.center().x);
+                let response = ui
+                    .interact(gutter, Id::new("divider"), Sense::drag())
+                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                if response.dragged() {
+                    self.split =
+                        (self.split + response.drag_delta().x / usable_width).clamp(0.27, 0.73);
+                    ui.ctx().request_repaint();
+                }
+                let stroke = Stroke::new(
+                    1.0_f32,
+                    if response.hovered() || response.dragged() {
+                        ui.visuals().strong_text_color()
+                    } else {
+                        ui.visuals().window_stroke.color
+                    },
+                );
+                ui.painter()
+                    .vline(gutter.center().x, gutter.y_range(), stroke);
+                let left =
+                    egui::Rect::from_min_max(rect.min, egui::pos2(gutter.left(), rect.bottom()));
+                let right =
+                    egui::Rect::from_min_max(egui::pos2(gutter.right(), rect.top()), rect.max);
+                let (left_pane, right_pane) = if self.preview_on_left {
+                    (Pane::Preview, Pane::Editor)
+                } else {
+                    (Pane::Editor, Pane::Preview)
+                };
+                for (bounds, pane) in [(left, left_pane), (right, right_pane)] {
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt(pane.label())
+                            .max_rect(bounds),
+                        |ui| {
+                            ui.set_clip_rect(bounds.intersect(ui.clip_rect()));
+                            self.pane(ui, pane, false);
+                        },
+                    );
+                }
+            }
+            (true, false) => self.pane(ui, Pane::Preview, false),
+            (false, true) => self.pane(ui, Pane::Editor, false),
+            (true, true) => {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(45.0);
+                    ui.heading("Both panes are in separate windows");
+                    if ui.button("Dock Markdown").clicked() {
+                        self.editor_out = false;
+                    }
+                    if ui.button("Dock live preview").clicked() {
+                        self.preview_out = false;
+                    }
+                });
+            }
+        }
+    }
+
+    fn swap_button(&mut self, ui: &mut Ui, toolbar_gap: egui::Rect, divider_x: f32) {
+        let size = egui::vec2(32.0, 28.0);
+        let safe_centers = toolbar_gap.shrink2(egui::vec2(size.x / 2.0, 0.0));
+        let x = divider_x.clamp(
+            safe_centers.left(),
+            safe_centers.right().max(safe_centers.left()),
+        );
+        let bounds = egui::Rect::from_center_size(egui::pos2(x, toolbar_gap.center().y), size);
+        let mut toolbar = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("toolbar-swap")
+                .max_rect(bounds),
+        );
+        toolbar.set_clip_rect(toolbar_gap);
+        let swap = toolbar.put(
+            bounds,
+            Button::new(RichText::new("\u{21c4}").monospace().size(18.0)),
+        );
+        swap.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, toolbar.is_enabled(), "Swap panes")
+        });
+        if swap.on_hover_text("Swap editor and preview").clicked() {
+            self.preview_on_left = !self.preview_on_left;
+        }
+    }
+
+    fn pane(&mut self, ui: &mut Ui, pane: Pane, detached: bool) {
+        Frame::new()
+            .inner_margin(Margin::symmetric(12, 6))
+            .fill(ui.visuals().window_fill)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(RichText::new(pane.label()).strong()).truncate());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .button(if detached { "Dock" } else { "Pop out" })
+                            .clicked()
+                        {
+                            self.pop_out(pane, !detached);
+                            ui.ctx().request_repaint_of(ViewportId::ROOT);
+                        }
+                        if detached
+                            && matches!(pane, Pane::Editor)
+                            && ui
+                                .add_enabled(self.active_dirty(), Button::new("Save"))
+                                .on_hover_text("Ctrl+S")
+                                .clicked()
+                        {
+                            self.save_active();
+                        }
+                    });
+                });
+            });
+        if detached {
+            if let Some(path) = &self.active {
+                let dirty = if self.active_dirty() {
+                    "  • Unsaved"
+                } else {
+                    ""
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{}{dirty}", file_name(path)))
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                    )
+                    .truncate(),
+                );
+            }
+            if matches!(pane, Pane::Editor) {
+                if let Some(notice) = &self.notice {
+                    let colour = if notice.error {
+                        ui.visuals().warn_fg_color
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    ui.label(RichText::new(&notice.message).small().color(colour));
+                }
+            }
+        }
+
+        let Some(path) = self.active.clone() else {
+            return;
+        };
+        if matches!(pane, Pane::Editor) {
+            let colours = self.plugins.markdown_colours();
+            let document = self
+                .documents
+                .get_mut(&path)
+                .expect("selected page is loaded");
+            Frame::new()
+                .fill(ui.visuals().extreme_bg_color)
+                .show(ui, |ui| {
+                    ScrollArea::vertical()
+                        .id_salt(("edit-scroll", &path))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let size = ui.available_size();
+                            let mut edit = TextEdit::multiline(&mut document.text)
+                                .code_editor()
+                                .margin(Margin::symmetric(14, 11))
+                                .frame(false)
+                                .id(Id::new(("document-editor", &path)))
+                                .desired_width(f32::INFINITY)
+                                .min_size(size);
+                            let mut highlighter = highlight::layout;
+                            if colours {
+                                edit = edit.layouter(&mut highlighter);
+                            }
+                            let mut output = edit.show(ui);
+                            let formatted =
+                                formatting::selection_menu(ui, &mut output, &mut document.text);
+                            if output.response.changed() || formatted {
+                                ui.ctx().request_repaint_of(ViewportId::ROOT);
+                                ui.ctx().request_repaint_of(Pane::Preview.viewport());
+                            }
+                        });
+                });
+        } else {
+            Frame::new()
+                .inner_margin(Margin::symmetric(16, 8))
+                .fill(ui.visuals().panel_fill)
+                .show(ui, |ui| {
+                    let document = &self.documents[&path];
+                    if let Some(link) = self.preview.show(ui, &self.folder, &path, &document.text) {
+                        self.follow_link(ui.ctx(), &path, link);
+                    }
+                });
+        }
+    }
+
+    fn follow_link(&mut self, ctx: &Context, document: &Path, link: egui::OpenUrl) {
+        if let Some(url) = relative_url(document, &link.url) {
+            if let Ok(target) = url.to_file_path() {
+                let markdown = if is_markdown(&target) {
+                    target.clone()
+                } else {
+                    target.with_extension("md")
+                };
+                if let Some(page) = self
+                    .pages
+                    .iter()
+                    .find(|page| **page == target || **page == markdown)
+                    .cloned()
+                {
+                    self.select(page, url.fragment().map(str::to_owned));
+                    ctx.request_repaint_of(ViewportId::ROOT);
+                    ctx.request_repaint_of(Pane::Editor.viewport());
+                    ctx.request_repaint_of(Pane::Preview.viewport());
+                    return;
+                }
+            }
+        }
+        if url::Url::parse(&link.url)
+            .is_ok_and(|url| matches!(url.scheme(), "https" | "http" | "mailto"))
+        {
+            ctx.open_url(link);
+        } else {
+            self.error(format!("Page link could not be opened: {}", link.url));
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+    }
+
+    fn detached(&mut self, ctx: &Context, pane: Pane) {
+        let name = self.active.as_deref().map_or("Margin", file_name);
+        ctx.show_viewport_immediate(
+            pane.viewport(),
+            ViewportBuilder::default()
+                .with_title(format!("{name} — {}", pane.label()))
+                .with_inner_size([700.0, 670.0])
+                .with_min_inner_size([350.0, 300.0]),
+            |ctx, _| {
+                if ctx.input(|input| input.viewport().close_requested()) {
+                    self.pop_out(pane, false);
+                    ctx.request_repaint_of(ViewportId::ROOT);
+                    return;
+                }
+                if !self.confirm_close
+                    && ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::S))
+                {
+                    self.save_active();
+                    ctx.request_repaint_of(ViewportId::ROOT);
+                }
+                egui::CentralPanel::default()
+                    .frame(Frame::new().fill(ctx.style().visuals.panel_fill))
+                    .show(ctx, |ui| {
+                        ui.add_enabled_ui(!self.confirm_close, |ui| self.pane(ui, pane, true));
+                    });
+            },
+        );
+    }
+
+    fn close_dialog(&mut self, ctx: &Context) {
+        let dirty = self.dirty_paths();
+        let dialog = Modal::new(Id::new("exit-confirmation")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading("Save your changes?");
+            ui.label(format!("{} page(s) have unsaved changes.", dirty.len()));
+            if let Some(notice) = self.notice.as_ref().filter(|notice| notice.error) {
+                ui.label(RichText::new(&notice.message).color(ui.visuals().warn_fg_color));
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Save all and quit").clicked()
+                    && dirty.iter().all(|path| self.save(path))
+                {
+                    self.allow_close = true;
+                }
+                if ui.button("Discard and quit").clicked() {
+                    self.allow_close = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.confirm_close = false;
+                }
+            });
+        });
+        if self.allow_close {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        } else if dialog.should_close() {
+            self.confirm_close = false;
+        }
+    }
+}
+
+impl eframe::App for Editor {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|input| input.viewport().close_requested())
+            && !self.allow_close
+            && !self.dirty_paths().is_empty()
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.confirm_close = true;
+        }
+
+        if !self.confirm_close {
+            if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::S)) {
+                self.save_active();
+            }
+            if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::O)) {
+                self.browse();
+            }
+        }
+
+        let toolbar = egui::TopBottomPanel::top("toolbar")
+            .frame(chrome_frame(ctx))
+            .show(ctx, |ui| self.toolbar(ui));
+        let toolbar_gap =
+            egui::Rect::from_x_y_ranges(toolbar.inner, toolbar.response.rect.y_range());
+        egui::TopBottomPanel::bottom("status")
+            .frame(chrome_frame(ctx))
+            .show(ctx, |ui| {
+                self.status(ui);
+            });
+        if self.pages_visible {
+            egui::SidePanel::left("pages")
+                .default_width(226.0)
+                .width_range(150.0..=350.0)
+                .frame(chrome_frame(ctx))
+                .show(ctx, |ui| self.sidebar(ui));
+        }
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(ctx.style().visuals.panel_fill))
+            .show(ctx, |ui| {
+                self.workspace(ui, toolbar_gap);
+            });
+
+        if self.editor_out {
+            self.detached(ctx, Pane::Editor);
+        }
+        if self.preview_out {
+            self.detached(ctx, Pane::Preview);
+        }
+        if !self.confirm_close && self.plugins.show(ctx) {
+            ctx.request_repaint();
+            ctx.request_repaint_of(Pane::Editor.viewport());
+        }
+        if self.confirm_close {
+            self.close_dialog(ctx);
+        }
+    }
+}
+
+fn chrome_frame(ctx: &Context) -> Frame {
+    Frame::new()
+        .inner_margin(Margin::symmetric(12, 8))
+        .fill(ctx.style().visuals.window_fill)
+}
+
+fn file_name(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("Markdown")
+}
