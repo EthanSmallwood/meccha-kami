@@ -9,6 +9,7 @@ use pulldown_cmark::{Alignment, Event, Parser, Tag, TagEnd};
 use crate::{
     formatting::{self, InlineStyles},
     preview::markdown_options,
+    preview_edit,
 };
 
 const CELL_PAD_X: f32 = 9.0;
@@ -21,7 +22,10 @@ pub struct Table {
     rows: Vec<Vec<Cell>>,
 }
 
-type Cell = Vec<Event<'static>>;
+struct Cell {
+    span: Option<Range<usize>>,
+    events: Vec<Event<'static>>,
+}
 
 pub fn parse(markdown: &str) -> (Vec<Table>, String) {
     let parser = Parser::new_ext(markdown, markdown_options());
@@ -65,7 +69,18 @@ pub fn parse(markdown: &str) -> (Vec<Table>, String) {
                     Event::Start(Tag::TableHead | Tag::TableRow) => table.rows.push(Vec::new()),
                     Event::Start(Tag::TableCell) => {
                         if let Some(row) = table.rows.last_mut() {
-                            row.push(Vec::new());
+                            // GFM pads short rows with synthetic cells that have no source delimiter.
+                            let span = (!span.is_empty()
+                                || span
+                                    .start
+                                    .checked_sub(1)
+                                    .and_then(|offset| markdown.as_bytes().get(offset))
+                                    == Some(&b'|'))
+                            .then_some(span);
+                            row.push(Cell {
+                                span,
+                                events: Vec::new(),
+                            });
                         }
                     }
                     Event::Text(_)
@@ -79,12 +94,12 @@ pub fn parse(markdown: &str) -> (Vec<Table>, String) {
                         TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link,
                     ) => {
                         if let Some(cell) = table.rows.last_mut().and_then(|row| row.last_mut()) {
-                            cell.push(event.into_static());
+                            cell.events.push(event.into_static());
                         }
                     }
                     Event::InlineHtml(ref tag) if formatting::parse_tag(tag).is_some() => {
                         if let Some(cell) = table.rows.last_mut().and_then(|row| row.last_mut()) {
-                            cell.push(event.into_static());
+                            cell.events.push(event.into_static());
                         }
                     }
                     Event::End(TagEnd::TableHead | TagEnd::TableRow | TagEnd::TableCell) => {}
@@ -98,14 +113,14 @@ pub fn parse(markdown: &str) -> (Vec<Table>, String) {
 }
 
 impl Table {
-    pub fn show(&self, ui: &mut Ui, available: f32) {
+    pub fn show(&self, ui: &mut Ui, available: f32, editable: bool) -> Option<Range<usize>> {
         let rows: Vec<Vec<CellLayout>> = self
             .rows
             .iter()
             .enumerate()
             .map(|(index, row)| {
                 row.iter()
-                    .map(|cell| CellLayout::new(ui, cell, index == 0))
+                    .map(|cell| CellLayout::new(ui, &cell.events, index == 0))
                     .collect()
             })
             .collect();
@@ -124,13 +139,22 @@ impl Table {
                 .max_width(available)
                 .auto_shrink([true, true])
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .show(ui, |ui| self.draw(ui, rows, &widths, total));
+                .show(ui, |ui| self.draw(ui, rows, &widths, total, editable))
+                .inner
         } else {
-            self.draw(ui, rows, &widths, total);
+            self.draw(ui, rows, &widths, total, editable)
         }
     }
 
-    fn draw(&self, ui: &mut Ui, rows: Vec<Vec<CellLayout>>, widths: &[f32], total: f32) {
+    fn draw(
+        &self,
+        ui: &mut Ui,
+        rows: Vec<Vec<CellLayout>>,
+        widths: &[f32],
+        total: f32,
+        editable: bool,
+    ) -> Option<Range<usize>> {
+        let mut requested = None;
         let border = ui.visuals().window_stroke;
         let top = ui.next_widget_position();
         let text = ui.visuals().text_color();
@@ -170,6 +194,30 @@ impl Table {
             for (column, (width, alignment)) in widths.iter().zip(&self.columns).enumerate() {
                 let right = left + width;
                 ui.painter().vline(left, row.y_range(), border);
+                if editable {
+                    if let Some(span) = self.rows[index]
+                        .get(column)
+                        .and_then(|cell| cell.span.as_ref())
+                    {
+                        let rect = Rect::from_min_max(
+                            Pos2::new(left, row.top()),
+                            Pos2::new(right, row.bottom()),
+                        );
+                        let id =
+                            ui.make_persistent_id(("edit-cell", self.span.start, index, column));
+                        let response = ui.interact(rect, id, Sense::click());
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                ui.is_enabled(),
+                                "Edit table cell",
+                            )
+                        });
+                        if preview_edit::activate(ui, &response, "Edit table cell") {
+                            requested = Some(span.clone());
+                        }
+                    }
+                }
                 if let Some((galley, links)) = cells.get(column) {
                     let x = match horizontal_alignment(*alignment) {
                         Align::Min => left + CELL_PAD_X,
@@ -187,6 +235,7 @@ impl Table {
                 ui.painter().hline(row.x_range(), top.y, border);
             }
         }
+        requested
     }
 }
 
@@ -217,7 +266,7 @@ struct CellLayout<'a> {
 }
 
 impl<'a> CellLayout<'a> {
-    fn new(ui: &Ui, events: &'a Cell, header: bool) -> Self {
+    fn new(ui: &Ui, events: &'a [Event<'static>], header: bool) -> Self {
         let visuals = ui.visuals();
         let mut font = TextStyle::Body.resolve(ui.style());
         if header {
@@ -372,8 +421,9 @@ mod tests {
         assert_eq!(table.columns, [Alignment::Left, Alignment::Right]);
         assert_eq!(table.rows.len(), 2);
         assert_eq!(table.rows[1].len(), 2);
-        assert!(table.rows[1][0].iter().any(|event| matches!(event, Event::Start(Tag::Link { dest_url, .. }) if dest_url.as_ref() == "Timings")));
+        assert!(table.rows[1][0].events.iter().any(|event| matches!(event, Event::Start(Tag::Link { dest_url, .. }) if dest_url.as_ref() == "Timings")));
         let label = table.rows[1][0]
+            .events
             .iter()
             .filter_map(|event| match event {
                 Event::Text(text) => Some(text.as_ref()),
@@ -383,6 +433,13 @@ mod tests {
         assert_eq!(label, "A|B");
         assert!(definitions.contains("[ref]: Timings"));
         assert!(document[table.span.clone()].starts_with("| Name"));
+    }
+
+    #[test]
+    fn padding_a_short_row_does_not_expose_the_next_row_as_an_editable_cell() {
+        let (tables, _) = parse("| A | B |\n| - | - |\n| short |\n| next | row |\n");
+        assert!(tables[0].rows[1][1].span.is_none());
+        assert!(tables[0].rows[2][0].span.is_some());
     }
 
     #[test]

@@ -5,6 +5,7 @@ mod formatting;
 mod highlight;
 mod plugins;
 mod preview;
+mod preview_edit;
 mod settings;
 mod tables;
 mod theme;
@@ -597,8 +598,31 @@ impl Editor {
                 .fill(ui.visuals().panel_fill)
                 .show(ui, |ui| {
                     let document = &self.documents[&path];
-                    if let Some(link) = self.preview.show(ui, &self.folder, &path, &document.text) {
-                        self.follow_link(ui.ctx(), &path, link);
+                    match self.preview.show(
+                        ui,
+                        &self.folder,
+                        &path,
+                        &document.text,
+                        self.plugins.preview_editing(),
+                    ) {
+                        Some(preview::Action::Open(link)) => {
+                            self.follow_link(ui.ctx(), &path, link)
+                        }
+                        Some(preview::Action::Edit(patch)) => {
+                            let document = self
+                                .documents
+                                .get_mut(&path)
+                                .expect("selected page is loaded");
+                            patch.apply(
+                                ui.ctx(),
+                                Id::new(("document-editor", &path)),
+                                &mut document.text,
+                            );
+                            ui.ctx().request_repaint_of(ViewportId::ROOT);
+                            ui.ctx().request_repaint_of(Pane::Editor.viewport());
+                            ui.ctx().request_repaint_of(Pane::Preview.viewport());
+                        }
+                        None => {}
                     }
                 });
         }
@@ -747,6 +771,7 @@ impl eframe::App for Editor {
         if !self.confirm_close && self.plugins.show(ctx) {
             ctx.request_repaint();
             ctx.request_repaint_of(Pane::Editor.viewport());
+            ctx.request_repaint_of(Pane::Preview.viewport());
         }
         if self.confirm_close {
             self.close_dialog(ctx);

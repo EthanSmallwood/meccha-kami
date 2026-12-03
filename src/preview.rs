@@ -10,13 +10,29 @@ use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use url::Url;
 
-use crate::tables::{self, Table};
+use crate::{
+    preview_edit::{self, EditRequest, Patch, PreviewEdit},
+    tables::{self, Table},
+};
+
+pub enum Action {
+    Open(egui::OpenUrl),
+    Edit(Patch),
+}
+
+struct ImageSpan {
+    source: Range<usize>,
+    rendered: Range<usize>,
+}
 
 #[derive(Default)]
 pub struct Preview {
     path: PathBuf,
     source: String,
     rendered: String,
+    image_spans: Vec<ImageSpan>,
+    blocks: Vec<Range<usize>>,
+    edit: Option<PreviewEdit>,
     tables: Vec<Table>,
     references: String,
     headings: HashMap<String, usize>,
@@ -38,7 +54,8 @@ impl Preview {
         folder: &Path,
         path: &Path,
         text: &str,
-    ) -> Option<egui::OpenUrl> {
+        editable: bool,
+    ) -> Option<Action> {
         if self.path != path || self.source != text {
             self.path = path.to_owned();
             self.source.clear();
@@ -46,6 +63,7 @@ impl Preview {
             self.rendered = self.with_local_images(ui.ctx(), folder, path, text);
             self.headings = heading_offsets(&self.rendered);
             (self.tables, self.references) = tables::parse(&self.rendered);
+            self.blocks = preview_edit::blocks(&self.rendered);
         }
 
         let split = self
@@ -55,6 +73,14 @@ impl Preview {
             .copied();
         let jump = std::mem::take(&mut self.jump);
         let width = (ui.available_width() - 12.0).max(100.0) as usize;
+        if editable {
+            ui.label(
+                egui::RichText::new("Double-click a block or cell to edit")
+                    .small()
+                    .weak(),
+            );
+        }
+        let mut requested = None;
         let output_start = ui.ctx().output(|output| output.commands.len());
         egui::ScrollArea::both()
             .id_salt(("preview-scroll", path))
@@ -63,7 +89,7 @@ impl Preview {
                 ui.set_max_width(width as f32);
                 // Separate the linked section so egui can target its actual rendered position.
                 if let Some(offset) = split {
-                    self.render(ui, width, 0..offset);
+                    requested = self.render(ui, width, 0..offset, editable);
                 }
                 if jump {
                     let position: Pos2 = ui.next_widget_position();
@@ -72,10 +98,12 @@ impl Preview {
                         Some(Align::TOP),
                     );
                 }
-                self.render(ui, width, split.unwrap_or(0)..self.rendered.len());
+                requested = self
+                    .render(ui, width, split.unwrap_or(0)..self.rendered.len(), editable)
+                    .or(requested.take());
             });
 
-        ui.ctx().output_mut(|output| {
+        let navigation = ui.ctx().output_mut(|output| {
             let index = output
                 .commands
                 .iter()
@@ -88,10 +116,41 @@ impl Preview {
                 egui::OutputCommand::OpenUrl(link) => Some(link),
                 _ => unreachable!(),
             }
-        })
+        });
+        if self.edit.is_none() {
+            if let Some(request) = requested {
+                if let Some(span) = original_range(&self.image_spans, request.span) {
+                    self.edit = PreviewEdit::new(
+                        path,
+                        &self.source,
+                        EditRequest {
+                            span,
+                            cell: request.cell,
+                        },
+                    );
+                }
+            }
+        }
+        if let Some(editor) = &mut self.edit {
+            let (close, patch) = editor.show(ui.ctx(), path, text);
+            if close {
+                self.edit = None;
+            }
+            return patch.map(Action::Edit);
+        }
+        navigation.map(Action::Open)
     }
 
-    fn render(&mut self, ui: &mut egui::Ui, width: usize, range: Range<usize>) {
+    fn render(
+        &mut self,
+        ui: &mut egui::Ui,
+        width: usize,
+        range: Range<usize>,
+        editable: bool,
+    ) -> Option<EditRequest> {
+        if editable {
+            return self.render_editable(ui, width, range);
+        }
         let mut start = range.start;
         for table in self
             .tables
@@ -107,7 +166,7 @@ impl Preview {
             );
             let spacing = ui.spacing_mut().item_spacing.y;
             ui.spacing_mut().item_spacing.y = 0.0;
-            table.show(ui, width as f32);
+            table.show(ui, width as f32, false);
             ui.spacing_mut().item_spacing.y = spacing;
             ui.add_space(spacing);
             start = table.span.end;
@@ -124,6 +183,76 @@ impl Preview {
             &self.rendered[start..range.end],
             references,
         );
+        None
+    }
+
+    fn render_editable(
+        &mut self,
+        ui: &mut egui::Ui,
+        width: usize,
+        range: Range<usize>,
+    ) -> Option<EditRequest> {
+        let mut start = range.start;
+        let mut request = None;
+        for block in self
+            .blocks
+            .iter()
+            .filter(|block| block.start >= range.start && block.end <= range.end)
+        {
+            Self::render_fragment(
+                ui,
+                width,
+                &mut self.cache,
+                &self.rendered[start..block.start],
+                &self.references,
+            );
+            if let Some(table) = self.tables.iter().find(|table| table.span == *block) {
+                let spacing = ui.spacing_mut().item_spacing.y;
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if let Some(span) = table.show(ui, width as f32, true) {
+                    request = Some(EditRequest { span, cell: true });
+                }
+                ui.spacing_mut().item_spacing.y = spacing;
+                ui.add_space(spacing);
+            } else {
+                let block_view = ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt(("edit-block", block.start))
+                        .sense(egui::Sense::click()),
+                    |ui| {
+                        Self::render_fragment(
+                            ui,
+                            width,
+                            &mut self.cache,
+                            &self.rendered[block.clone()],
+                            &self.references,
+                        )
+                    },
+                );
+                block_view.response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        ui.is_enabled(),
+                        "Edit preview block",
+                    )
+                });
+                if preview_edit::activate(ui, &block_view.response, "Edit preview block") {
+                    request = Some(EditRequest {
+                        span: block.clone(),
+                        cell: false,
+                    });
+                }
+            }
+            start = block.end;
+        }
+        Self::render_fragment(
+            ui,
+            width,
+            &mut self.cache,
+            &self.rendered[start..range.end],
+            &self.references,
+        );
+        request
     }
 
     fn render_fragment(
@@ -192,10 +321,20 @@ impl Preview {
                 _ => (),
             }
         }
-        let mut result = text.to_owned();
-        for (range, replacement) in replacements.into_iter().rev() {
-            result.replace_range(range, &replacement);
+        self.image_spans.clear();
+        let mut result = String::with_capacity(text.len());
+        let mut start = 0;
+        for (span, replacement) in replacements {
+            result.push_str(&text[start..span.start]);
+            let rendered_start = result.len();
+            result.push_str(&replacement);
+            start = span.end;
+            self.image_spans.push(ImageSpan {
+                source: span,
+                rendered: rendered_start..result.len(),
+            });
         }
+        result.push_str(&text[start..]);
         result
     }
 
@@ -207,6 +346,24 @@ impl Preview {
         }
         Some(uri)
     }
+}
+
+fn original_range(images: &[ImageSpan], range: Range<usize>) -> Option<Range<usize>> {
+    let original_offset = |offset| {
+        let (mut previous_source, mut previous_rendered) = (0, 0);
+        for image in images {
+            if offset <= image.rendered.start {
+                break;
+            }
+            if offset < image.rendered.end {
+                return None;
+            }
+            previous_source = image.source.end;
+            previous_rendered = image.rendered.end;
+        }
+        Some(previous_source + (offset - previous_rendered))
+    };
+    Some(original_offset(range.start)?..original_offset(range.end)?)
 }
 
 pub(crate) fn markdown_options() -> Options {
@@ -293,6 +450,18 @@ pub fn relative_url(document: &Path, target: &str) -> Option<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editable_blocks_map_to_the_markdown_on_either_side_of_local_images() {
+        let images = [ImageSpan {
+            source: 5..55,
+            rendered: 5..20,
+        }];
+        assert_eq!(original_range(&images, 0..5), Some(0..5));
+        assert_eq!(original_range(&images, 5..20), Some(5..55));
+        assert_eq!(original_range(&images, 21..30), Some(56..65));
+        assert_eq!(original_range(&images, 16..29), None);
+    }
 
     #[test]
     fn wiki_diagrams_use_the_local_export_and_cannot_escape_it() -> std::io::Result<()> {
