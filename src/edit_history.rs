@@ -36,18 +36,91 @@ impl Direction {
 type Snapshot = (CCursorRange, String);
 type TextEditUndoer = Undoer<Snapshot>;
 
+#[derive(Clone, Copy, Default)]
+struct Availability {
+    undo: bool,
+    redo: bool,
+}
+
+#[derive(Clone)]
+struct CachedAvailability {
+    editor_id: Id,
+    snapshot: Snapshot,
+    buttons: Availability,
+    refresh_at: f64,
+}
+
+fn availability(ctx: &Context, editor_id: Id, text: &str) -> Availability {
+    let cache_id = Id::new("edit-history-availability");
+    let Some(state) = TextEdit::load_state(ctx, editor_id) else {
+        ctx.data_mut(|data| data.remove::<CachedAvailability>(cache_id));
+        return Availability::default();
+    };
+    let cursor = state.cursor.char_range().unwrap_or_default();
+    let now = ctx.input(|input| input.time);
+    let cached = ctx.data_mut(|data| {
+        let cache = data.get_temp_mut_or_insert_with(cache_id, || CachedAvailability {
+            editor_id,
+            snapshot: (cursor, String::new()),
+            buttons: Availability::default(),
+            refresh_at: f64::NEG_INFINITY,
+        });
+        (cache.editor_id == editor_id
+            && cache.snapshot.0 == cursor
+            && cache.snapshot.1 == text
+            && now < cache.refresh_at)
+            .then_some(cache.buttons)
+    });
+    if let Some(buttons) = cached {
+        return buttons;
+    }
+
+    // Egui's undoer owns document snapshots. Inspect it when the edit changes,
+    // and occasionally after typing settles, instead of cloning it every frame.
+    let mut snapshot = (cursor, text.to_owned());
+    let mut undoer = state.undoer();
+    let redo = undoer.has_redo(&snapshot)
+        && step(&mut undoer.clone(), &mut snapshot.clone(), Direction::Redo).is_some();
+    let undo = step(&mut undoer, &mut snapshot, Direction::Undo).is_some();
+    let buttons = Availability { undo, redo };
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            cache_id,
+            CachedAvailability {
+                editor_id,
+                snapshot: (cursor, text.to_owned()),
+                buttons,
+                refresh_at: now + 1.0,
+            },
+        )
+    });
+    buttons
+}
+
 pub fn controls(ui: &mut Ui, editor_id: Id, text: &mut String) -> bool {
+    let enabled = availability(ui.ctx(), editor_id, text);
     let mut changed = false;
-    for direction in [Direction::Undo, Direction::Redo] {
+    for (direction, available) in [
+        (Direction::Undo, enabled.undo),
+        (Direction::Redo, enabled.redo),
+    ] {
         let button = ui
-            .button(RichText::new(direction.icon()).monospace().size(16.0))
+            .add_enabled(
+                available,
+                egui::Button::new(RichText::new(direction.icon()).monospace().size(16.0)),
+            )
             .on_hover_text(format!(
                 "{} ({}) · Right-click for history",
                 direction.label(),
                 direction.shortcut()
-            ));
+            ))
+            .on_disabled_hover_text(format!("Nothing to {}", direction.label().to_lowercase()));
         button.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), direction.label())
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                button.enabled(),
+                direction.label(),
+            )
         });
 
         let mut steps = button.clicked().then_some(1);
