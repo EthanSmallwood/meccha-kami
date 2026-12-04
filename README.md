@@ -2,6 +2,12 @@
 
 **meccha kami** is a Rust desktop editor for local Markdown files. Use **File → Open folder** to browse a collection or **File → Open file** to work on a single Markdown document. The executable also accepts a folder or Markdown file as its first argument. On Windows, an optional `startup-folder` file in `%LOCALAPPDATA%\Margin` supplies the first workspace before any Quick Resume history exists.
 
+## Install on Windows
+
+Run `meccha-kami-setup.exe` on 64-bit Windows. Setup installs for the current user without administrator rights and adds **meccha kami** to the Start menu. Close the app before running Setup again to update it. To remove it, use **Settings → Apps → Installed apps**. Uninstalling preserves your Markdown files and settings.
+
+## Using the editor
+
 - **File → Close folder** or **Close file** (Ctrl+W) goes to **Quick Resume**. Recent files and folders are saved locally. Reopening a folder restores its last selected page.
 - The **File** menu prompts to save or discard pending edits when closing or switching workspaces. Cancel to keep editing.
 
@@ -12,7 +18,7 @@
 - **Plugins** lets you subscribe to **Markdown Colours** to highlight the source as you type. Use **Unsubscribe** to turn it off. The subscription is a local preference.
 - Select text in the editor, or double-click a word, to open the formatting menu. Underline, highlight and colour use inline HTML in the saved Markdown.
 - Subscribe to **Edit Preview** under **Plugins**, then double-click a block or table cell in the preview. Choose **Apply to draft** to update the shared Markdown.
-- Use the **Undo** and **Redo** arrows in the Markdown pane. Right-click an arrow to jump through recent edits.
+- Use the **Undo** and **Redo** arrows in the Markdown pane. Each arrow greys out when it has no edits available in that direction. Right-click an enabled arrow to jump through recent edits.
 - **Ctrl+S** saves the active page. If you switch pages with unsaved changes, the app keeps each draft in memory and marks it in the sidebar.
 - The preview opens local wiki page links and uses bundled images from Gitea wiki exports. Mermaid source remains editable as a Markdown code block.
 - Tables in the preview have a distinct header, cell borders, wrapped text and column alignment. Wide tables scroll horizontally.
@@ -28,5 +34,17 @@ cargo test --locked
 ```
 
 The release binary is `target/release/meccha-kami.exe`. Windows builds embed the application icon.
+
+### Build the Windows installer
+
+After building the Windows x64 release, install [NSIS 3](https://nsis.sourceforge.io/Download) and run this from the repository root. Add the NSIS installation folder to `PATH` or invoke `makensis.exe` by its full path.
+
+```powershell
+makensis /WX installer\meccha-kami.nsi
+```
+
+Setup is written to `meccha-kami-setup.exe` in the repository root. If the release executable lives in a custom Cargo target directory, pass `/DAPP_EXE=C:\path\to\meccha-kami.exe` before the `.nsi` path.
+
+## Settings and font license
 
 The app retains the previous `%LOCALAPPDATA%\Margin` settings folder so existing themes, plugin subscriptions and startup settings carry over. The Japanese wordmark uses a renamed five-glyph subset of Noto Sans JP under the [SIL Open Font License](assets/noto-sans-jp-OFL.txt).
