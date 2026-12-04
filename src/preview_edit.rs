@@ -8,12 +8,40 @@ use eframe::egui::{
     text::{CCursor, CCursorRange},
 };
 use pulldown_cmark::{Event, Parser, Tag};
+use serde::Deserialize;
 
 use crate::preview::markdown_options;
 
 pub struct EditRequest {
     pub span: Range<usize>,
     pub cell: bool,
+    pub label: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewActions {
+    pub hint: Option<String>,
+    pub block: Option<String>,
+    pub table_cell: Option<String>,
+    #[serde(default)]
+    double_click: bool,
+    #[serde(default)]
+    context_menu: bool,
+    #[serde(default)]
+    enter: bool,
+}
+
+impl PreviewActions {
+    pub fn is_valid(&self) -> bool {
+        (self.block.is_some() || self.table_cell.is_some())
+            && self
+                .block
+                .iter()
+                .chain(&self.table_cell)
+                .all(|label| !label.trim().is_empty())
+            && (self.double_click || self.context_menu || self.enter)
+    }
 }
 
 pub struct PreviewEdit {
@@ -22,6 +50,7 @@ pub struct PreviewEdit {
     span: Range<usize>,
     text: String,
     editing_cell: bool,
+    label: String,
     focus: bool,
 }
 
@@ -53,6 +82,7 @@ impl PreviewEdit {
             span: request.span.start + leading..request.span.start + end,
             text: content[leading..end].to_owned(),
             editing_cell: request.cell,
+            label: request.label,
             focus: true,
         })
     }
@@ -69,7 +99,7 @@ impl PreviewEdit {
         let modal = Modal::new(Id::new("preview-edit")).show(ctx, |ui| {
             let width = (ctx.content_rect().width() - 55.0).clamp(185.0, 435.0);
             ui.set_width(width);
-            ui.heading(if self.editing_cell { "Edit table cell" } else { "Edit preview block" });
+            ui.heading(&self.label);
             if !can_apply {
                 let message = if same_page {
                     "The source changed while this editor was open. Copy your edit, then reopen the block."
@@ -112,14 +142,50 @@ impl PreviewEdit {
 }
 
 impl Patch {
+    pub fn replace(span: Range<usize>, replacement: String) -> Self {
+        Self { span, replacement }
+    }
+
+    pub fn insert(ctx: &Context, editor_id: Id, text: &str, replacement: String) -> Self {
+        let selected =
+            TextEdit::load_state(ctx, editor_id).and_then(|state| state.cursor.char_range());
+        let span = selected.map_or(text.len()..text.len(), |selection| {
+            let characters = selection.as_sorted_char_range();
+            let mut indices = text.char_indices().map(|(index, _)| index);
+            let start = indices.nth(characters.start).unwrap_or(text.len());
+            let end = if characters.is_empty() {
+                start
+            } else {
+                indices.nth(characters.len() - 1).unwrap_or(text.len())
+            };
+            start..end
+        });
+        Self { span, replacement }
+    }
+
     pub fn apply(self, ctx: &Context, editor_id: Id, text: &mut String) {
+        self.apply_with_cursor(ctx, editor_id, text, None);
+    }
+
+    pub fn apply_with_cursor(
+        self,
+        ctx: &Context,
+        editor_id: Id,
+        text: &mut String,
+        cursor: Option<CCursorRange>,
+    ) {
+        if text[self.span.clone()] == self.replacement {
+            return;
+        }
         let mut state = TextEdit::load_state(ctx, editor_id).unwrap_or_default();
         let start = text[..self.span.start].chars().count();
         let before = state
             .cursor
             .char_range()
             .unwrap_or_else(|| CCursorRange::one(CCursor::new(start)));
-        let after = CCursorRange::one(CCursor::new(start + self.replacement.chars().count()));
+        let after = cursor.unwrap_or_else(|| {
+            CCursorRange::one(CCursor::new(start + self.replacement.chars().count()))
+        });
         let mut undoer = state.undoer();
         undoer.add_undo(&(before, text.clone()));
         text.replace_range(self.span, &self.replacement);
@@ -130,25 +196,30 @@ impl Patch {
     }
 }
 
-pub fn activate(ui: &Ui, response: &Response, name: &str) -> bool {
+pub fn activate(ui: &Ui, response: &Response, name: &str, actions: &PreviewActions) -> bool {
     let mut open = false;
-    response.context_menu(|ui| {
-        if ui.button(name).clicked() {
-            open = true;
-            ui.close();
-        }
-    });
-    let double_click = ui.input(|input| {
-        input
-            .pointer
-            .button_double_clicked(egui::PointerButton::Primary)
-            && input
+    if actions.context_menu {
+        response.context_menu(|ui| {
+            if ui.button(name).clicked() {
+                open = true;
+                ui.close();
+            }
+        });
+    }
+    let double_click = actions.double_click
+        && ui.input(|input| {
+            input
                 .pointer
-                .interact_pos()
-                .is_some_and(|pos| response.rect.intersect(ui.clip_rect()).contains(pos))
-    });
+                .button_double_clicked(egui::PointerButton::Primary)
+                && input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|pos| response.rect.intersect(ui.clip_rect()).contains(pos))
+        });
     open || double_click
-        || (response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+        || (actions.enter
+            && response.has_focus()
+            && ui.input(|input| input.key_pressed(egui::Key::Enter)))
 }
 
 pub fn blocks(markdown: &str) -> Vec<Range<usize>> {
@@ -179,7 +250,7 @@ pub fn blocks(markdown: &str) -> Vec<Range<usize>> {
     result
 }
 
-fn escape_cell(text: &str) -> String {
+pub(crate) fn escape_cell(text: &str) -> String {
     let mut escaped = String::new();
     let mut backslashes = 0;
     for character in text.chars() {
@@ -216,6 +287,7 @@ mod tests {
             EditRequest {
                 span: start..start + 7,
                 cell: true,
+                label: "Edit cell".to_owned(),
             },
         )
         .unwrap();
@@ -239,5 +311,23 @@ mod tests {
         let spans = blocks(source);
         assert_eq!(spans.len(), 3);
         assert!(source[spans[1].clone()].contains("  - child"));
+    }
+
+    #[test]
+    fn inserting_a_snippet_replaces_a_unicode_selection_as_one_undo() {
+        let ctx = Context::default();
+        let id = Id::new("snippet-test");
+        let before = "前中後";
+        let mut text = before.to_owned();
+        let mut state = TextEdit::load_state(&ctx, id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::two(CCursor::new(1), CCursor::new(2))));
+        TextEdit::store_state(&ctx, id, state);
+        Patch::insert(&ctx, id, &text, "**選択**".to_owned()).apply(&ctx, id, &mut text);
+        assert_eq!(text, "前**選択**後");
+        let state = TextEdit::load_state(&ctx, id).unwrap();
+        let cursor = state.cursor.char_range().unwrap();
+        assert_eq!(state.undoer().undo(&(cursor, text)).unwrap().1, before);
     }
 }

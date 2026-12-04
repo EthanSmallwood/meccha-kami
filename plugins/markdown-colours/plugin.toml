@@ -1,0 +1,13 @@
+id = "meccha-kami.markdown-colours"
+name = "Markdown Colours"
+author = "meccha kami"
+version = "1.0.0"
+api_version = 1
+description = "Highlights headings, links, code and Markdown formatting as you type."
+
+[syntax]
+heading = { rgb = { light = [98, 49, 128], dark = [214, 182, 245] } }
+emphasis = { rgb = { light = [22, 97, 83], dark = [139, 219, 200] } }
+code = { rgb = { light = [140, 71, 29], dark = [247, 194, 140] } }
+link = "link"
+marker = "muted"

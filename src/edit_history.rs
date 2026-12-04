@@ -146,6 +146,22 @@ pub fn controls(ui: &mut Ui, editor_id: Id, text: &mut String) -> bool {
     changed
 }
 
+pub fn shortcuts(ctx: &Context, editor_id: Id, text: &mut String) -> bool {
+    let direction = ctx.input_mut(|input| {
+        use egui::{Key, Modifiers};
+        if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+            || input.consume_key(Modifiers::COMMAND, Key::Y)
+        {
+            Some(Direction::Redo)
+        } else if input.consume_key(Modifiers::COMMAND, Key::Z) {
+            Some(Direction::Undo)
+        } else {
+            None
+        }
+    });
+    direction.is_some_and(|direction| jump(ctx, editor_id, text, direction, 1))
+}
+
 fn current_state(cursors: Option<CCursorRange>, text: &str) -> Snapshot {
     (cursors.unwrap_or_default(), text.to_owned())
 }

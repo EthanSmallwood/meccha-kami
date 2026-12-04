@@ -1,6 +1,6 @@
 [package]
 name = "meccha-kami"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "A native Markdown editor with a detachable live preview"
 
@@ -10,7 +10,9 @@ egui_commonmark = { version = "0.22", default-features = false, features = ["pul
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
 tempfile = "3"
+toml = "1"
 url = "2"
 
 [build-dependencies]

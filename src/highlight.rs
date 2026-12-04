@@ -5,6 +5,7 @@ use eframe::egui::{
     text::{Galley, LayoutJob},
 };
 use pulldown_cmark::{Event, Parser, Tag};
+use serde::Deserialize;
 
 use crate::preview::markdown_options;
 
@@ -19,13 +20,31 @@ enum Syntax {
     Marker,
 }
 
-pub fn layout(ui: &Ui, buffer: &dyn TextBuffer, wrap_width: f32) -> Arc<Galley> {
-    let mut job = layout_job(ui, buffer.as_str());
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Palette {
+    heading: Option<Tint>,
+    emphasis: Option<Tint>,
+    link: Option<Tint>,
+    code: Option<Tint>,
+    marker: Option<Tint>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Tint {
+    Link,
+    Muted,
+    Rgb { light: [u8; 3], dark: [u8; 3] },
+}
+
+pub fn layout(ui: &Ui, buffer: &dyn TextBuffer, wrap_width: f32, palette: &Palette) -> Arc<Galley> {
+    let mut job = layout_job(ui, buffer.as_str(), palette);
     job.wrap.max_width = wrap_width;
     ui.fonts_mut(|fonts| fonts.layout_job(job))
 }
 
-fn layout_job(ui: &Ui, text: &str) -> LayoutJob {
+fn layout_job(ui: &Ui, text: &str, palette: &Palette) -> LayoutJob {
     let mut job = LayoutJob::default();
     let font = TextStyle::Monospace.resolve(ui.style());
     let styles = syntax_styles(text);
@@ -35,7 +54,7 @@ fn layout_job(ui: &Ui, text: &str) -> LayoutJob {
         job.append(
             &text[start..end],
             0.0,
-            TextFormat::simple(font.clone(), run[0].colour(ui)),
+            TextFormat::simple(font.clone(), palette.colour(run[0], ui)),
         );
         start = end;
     }
@@ -75,26 +94,25 @@ fn syntax_styles(text: &str) -> Vec<Syntax> {
     styles
 }
 
-impl Syntax {
-    fn colour(self, ui: &Ui) -> Color32 {
+impl Palette {
+    fn colour(&self, syntax: Syntax, ui: &Ui) -> Color32 {
         let visuals = ui.visuals();
-        let tint = |light, dark| if visuals.dark_mode { dark } else { light };
-        match self {
-            Self::Text => visuals.text_color(),
-            Self::Marker => visuals.weak_text_color(),
-            Self::Link => visuals.hyperlink_color,
-            Self::Heading => tint(
-                Color32::from_rgb(98, 49, 128),
-                Color32::from_rgb(214, 182, 245),
-            ),
-            Self::Emphasis => tint(
-                Color32::from_rgb(22, 97, 83),
-                Color32::from_rgb(139, 219, 200),
-            ),
-            Self::Code => tint(
-                Color32::from_rgb(140, 71, 29),
-                Color32::from_rgb(247, 194, 140),
-            ),
+        let tint = match syntax {
+            Syntax::Text => None,
+            Syntax::Heading => self.heading.as_ref(),
+            Syntax::Emphasis => self.emphasis.as_ref(),
+            Syntax::Link => self.link.as_ref(),
+            Syntax::Code => self.code.as_ref(),
+            Syntax::Marker => self.marker.as_ref(),
+        };
+        match tint {
+            None => visuals.text_color(),
+            Some(Tint::Muted) => visuals.weak_text_color(),
+            Some(Tint::Link) => visuals.hyperlink_color,
+            Some(Tint::Rgb { light, dark }) => {
+                let [r, g, b] = if visuals.dark_mode { dark } else { light };
+                Color32::from_rgb(*r, *g, *b)
+            }
         }
     }
 }

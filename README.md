@@ -15,13 +15,14 @@ Run `meccha-kami-setup.exe` on 64-bit Windows. Setup installs to `%LOCALAPPDATA%
 - **Hide pages** gives the editor and preview more room. **Show pages** restores the page list and its filter.
 - Choose **Light mode** or **Dark mode** in the toolbar. Both pop-out windows follow the selected theme, and the app remembers it when reopened.
 - Drag the divider to resize the split or double-click it to centre the panes. Click the **⇄** button in the top toolbar to swap the editor and preview. **Pop out** moves either pane to its own Windows window. **Dock**, or closing the detached window, returns it to the main window.
-- **Plugins** lets you subscribe to **Markdown Colours** to highlight the source as you type. Use **Unsubscribe** to turn it off. The subscription is a local preference.
+- **Plugins** loads packages from individual folders under `%LOCALAPPDATA%\meccha kami\plugins`. Get **Markdown Colours** and **Edit Preview** from the [plugins folder](plugins/). Choose **Open plugins folder**, copy in the individual plugin folders, then choose **Reload plugins** and **Enable**.
 - Select text in the editor, or double-click a word, to open the formatting menu. Underline, highlight and colour use inline HTML in the saved Markdown.
-- Subscribe to **Edit Preview** under **Plugins**, then double-click a block or table cell in the preview. Choose **Apply to draft** to update the shared Markdown.
+- With **Edit Preview** enabled, double-click a block or table cell in the preview. Choose **Apply to draft** to update the shared Markdown.
 - Use the **Undo** and **Redo** arrows in the Markdown pane. Each arrow greys out when it has no edits available in that direction. Right-click an enabled arrow to jump through recent edits.
 - **Ctrl+S** saves the active page. If you switch pages with unsaved changes, the app keeps each draft in memory and marks it in the sidebar.
 - The preview opens local wiki page links and uses bundled images from Gitea wiki exports. Mermaid source remains editable as a Markdown code block.
 - Tables in the preview have a distinct header, cell borders, wrapped text and column alignment. Wide tables scroll horizontally.
+- In the Markdown pane, supported tables appear as editable grids. Double-click a cell to edit its Markdown. Right-click a cell to select, copy, clear, insert or delete rows and columns. Table edits update the draft and can be undone. Toggle **Raw Markdown** to work directly with the table source.
 - Saving writes to the local Markdown file. Publishing to Gitea is separate.
 
 ## Building

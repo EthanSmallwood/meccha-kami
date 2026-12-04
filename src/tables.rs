@@ -9,7 +9,7 @@ use pulldown_cmark::{Alignment, Event, Parser, Tag, TagEnd};
 use crate::{
     formatting::{self, InlineStyles},
     preview::markdown_options,
-    preview_edit,
+    preview_edit::{self, PreviewActions},
 };
 
 const CELL_PAD_X: f32 = 9.0;
@@ -113,7 +113,48 @@ pub fn parse(markdown: &str) -> (Vec<Table>, String) {
 }
 
 impl Table {
-    pub fn show(&self, ui: &mut Ui, available: f32, editable: bool) -> Option<Range<usize>> {
+    pub fn columns(&self) -> usize {
+        self.columns.len()
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn show(
+        &self,
+        ui: &mut Ui,
+        available: f32,
+        actions: Option<&PreviewActions>,
+    ) -> Option<Range<usize>> {
+        let mut requested = None;
+        self.show_cells(ui, available, true, |ui, rect, index, column| {
+            if let Some(actions) = actions
+                && let Some(label) = &actions.table_cell
+                && let Some(span) = self.rows[index]
+                    .get(column)
+                    .and_then(|cell| cell.span.as_ref())
+            {
+                let id = ui.make_persistent_id(("edit-cell", self.span.start, index, column));
+                let response = ui.interact(rect, id, Sense::click());
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+                });
+                if preview_edit::activate(ui, &response, label, actions) {
+                    requested = Some(span.clone());
+                }
+            }
+        });
+        requested
+    }
+
+    pub fn show_cells(
+        &self,
+        ui: &mut Ui,
+        available: f32,
+        follow_links: bool,
+        mut interact: impl FnMut(&mut Ui, Rect, usize, usize),
+    ) {
         let rows: Vec<Vec<CellLayout>> = self
             .rows
             .iter()
@@ -139,10 +180,11 @@ impl Table {
                 .max_width(available)
                 .auto_shrink([true, true])
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .show(ui, |ui| self.draw(ui, rows, &widths, total, editable))
-                .inner
+                .show(ui, |ui| {
+                    self.draw(ui, rows, &widths, follow_links, &mut interact)
+                });
         } else {
-            self.draw(ui, rows, &widths, total, editable)
+            self.draw(ui, rows, &widths, follow_links, &mut interact);
         }
     }
 
@@ -151,10 +193,10 @@ impl Table {
         ui: &mut Ui,
         rows: Vec<Vec<CellLayout>>,
         widths: &[f32],
-        total: f32,
-        editable: bool,
-    ) -> Option<Range<usize>> {
-        let mut requested = None;
+        follow_links: bool,
+        interact: &mut impl FnMut(&mut Ui, Rect, usize, usize),
+    ) {
+        let total = widths.iter().sum();
         let border = ui.visuals().window_stroke;
         let top = ui.next_widget_position();
         let text = ui.visuals().text_color();
@@ -194,29 +236,10 @@ impl Table {
             for (column, (width, alignment)) in widths.iter().zip(&self.columns).enumerate() {
                 let right = left + width;
                 ui.painter().vline(left, row.y_range(), border);
-                if editable {
-                    if let Some(span) = self.rows[index]
-                        .get(column)
-                        .and_then(|cell| cell.span.as_ref())
-                    {
-                        let rect = Rect::from_min_max(
-                            Pos2::new(left, row.top()),
-                            Pos2::new(right, row.bottom()),
-                        );
-                        let id =
-                            ui.make_persistent_id(("edit-cell", self.span.start, index, column));
-                        let response = ui.interact(rect, id, Sense::click());
-                        response.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Button,
-                                ui.is_enabled(),
-                                "Edit table cell",
-                            )
-                        });
-                        if preview_edit::activate(ui, &response, "Edit table cell") {
-                            requested = Some(span.clone());
-                        }
-                    }
+                let rect =
+                    Rect::from_min_max(Pos2::new(left, row.top()), Pos2::new(right, row.bottom()));
+                if follow_links {
+                    interact(ui, rect, index, column);
                 }
                 if let Some((galley, links)) = cells.get(column) {
                     let x = match horizontal_alignment(*alignment) {
@@ -226,7 +249,12 @@ impl Table {
                     };
                     let position = Pos2::new(x, row.top() + CELL_PAD_Y);
                     ui.painter().galley(position, galley.clone(), text);
-                    show_links(ui, self.span.start, index, column, position, galley, links);
+                    if follow_links {
+                        show_links(ui, self.span.start, index, column, position, galley, links);
+                    }
+                }
+                if !follow_links {
+                    interact(ui, rect, index, column);
                 }
                 left = right;
             }
@@ -235,7 +263,6 @@ impl Table {
                 ui.painter().hline(row.x_range(), top.y, border);
             }
         }
-        requested
     }
 }
 

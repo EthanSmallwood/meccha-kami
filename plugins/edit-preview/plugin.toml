@@ -1,0 +1,14 @@
+id = "meccha-kami.edit-preview"
+name = "Edit Preview"
+author = "meccha kami"
+version = "1.0.0"
+api_version = 1
+description = "Edit a rendered block or table cell in the live preview."
+
+[preview_edit]
+hint = "Double-click a block or cell to edit"
+block = "Edit preview block"
+table_cell = "Edit table cell"
+double_click = true
+context_menu = true
+enter = true

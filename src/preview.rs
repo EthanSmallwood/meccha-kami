@@ -11,7 +11,7 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use url::Url;
 
 use crate::{
-    preview_edit::{self, EditRequest, Patch, PreviewEdit},
+    preview_edit::{self, EditRequest, Patch, PreviewActions, PreviewEdit},
     tables::{self, Table},
 };
 
@@ -58,7 +58,7 @@ impl Preview {
         folder: &Path,
         path: &Path,
         text: &str,
-        editable: bool,
+        actions: Option<&PreviewActions>,
     ) -> Option<Action> {
         if self.path != path || self.source != text {
             self.path = path.to_owned();
@@ -77,12 +77,8 @@ impl Preview {
             .copied();
         let jump = std::mem::take(&mut self.jump);
         let width = (ui.available_width() - 12.0).max(100.0) as usize;
-        if editable {
-            ui.label(
-                egui::RichText::new("Double-click a block or cell to edit")
-                    .small()
-                    .weak(),
-            );
+        if let Some(hint) = actions.and_then(|actions| actions.hint.as_ref()) {
+            ui.label(egui::RichText::new(hint).small().weak());
         }
         let mut requested = None;
         let output_start = ui.ctx().output(|output| output.commands.len());
@@ -93,7 +89,7 @@ impl Preview {
                 ui.set_max_width(width as f32);
                 // Separate the linked section so egui can target its actual rendered position.
                 if let Some(offset) = split {
-                    requested = self.render(ui, width, 0..offset, editable);
+                    requested = self.render(ui, width, 0..offset, actions);
                 }
                 if jump {
                     let position: Pos2 = ui.next_widget_position();
@@ -103,7 +99,7 @@ impl Preview {
                     );
                 }
                 requested = self
-                    .render(ui, width, split.unwrap_or(0)..self.rendered.len(), editable)
+                    .render(ui, width, split.unwrap_or(0)..self.rendered.len(), actions)
                     .or(requested.take());
             });
 
@@ -130,6 +126,7 @@ impl Preview {
                         EditRequest {
                             span,
                             cell: request.cell,
+                            label: request.label,
                         },
                     );
                 }
@@ -150,10 +147,10 @@ impl Preview {
         ui: &mut egui::Ui,
         width: usize,
         range: Range<usize>,
-        editable: bool,
+        actions: Option<&PreviewActions>,
     ) -> Option<EditRequest> {
-        if editable {
-            return self.render_editable(ui, width, range);
+        if let Some(actions) = actions {
+            return self.render_editable(ui, width, range, actions);
         }
         let mut start = range.start;
         for table in self
@@ -170,7 +167,7 @@ impl Preview {
             );
             let spacing = ui.spacing_mut().item_spacing.y;
             ui.spacing_mut().item_spacing.y = 0.0;
-            table.show(ui, width as f32, false);
+            table.show(ui, width as f32, None);
             ui.spacing_mut().item_spacing.y = spacing;
             ui.add_space(spacing);
             start = table.span.end;
@@ -195,6 +192,7 @@ impl Preview {
         ui: &mut egui::Ui,
         width: usize,
         range: Range<usize>,
+        actions: &PreviewActions,
     ) -> Option<EditRequest> {
         let mut start = range.start;
         let mut request = None;
@@ -213,12 +211,18 @@ impl Preview {
             if let Some(table) = self.tables.iter().find(|table| table.span == *block) {
                 let spacing = ui.spacing_mut().item_spacing.y;
                 ui.spacing_mut().item_spacing.y = 0.0;
-                if let Some(span) = table.show(ui, width as f32, true) {
-                    request = Some(EditRequest { span, cell: true });
+                if let Some(span) = table.show(ui, width as f32, Some(actions))
+                    && let Some(label) = &actions.table_cell
+                {
+                    request = Some(EditRequest {
+                        span,
+                        cell: true,
+                        label: label.clone(),
+                    });
                 }
                 ui.spacing_mut().item_spacing.y = spacing;
                 ui.add_space(spacing);
-            } else {
+            } else if let Some(label) = &actions.block {
                 let block_view = ui.scope_builder(
                     egui::UiBuilder::new()
                         .id_salt(("edit-block", block.start))
@@ -234,18 +238,23 @@ impl Preview {
                     },
                 );
                 block_view.response.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
-                        ui.is_enabled(),
-                        "Edit preview block",
-                    )
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
                 });
-                if preview_edit::activate(ui, &block_view.response, "Edit preview block") {
+                if preview_edit::activate(ui, &block_view.response, label, actions) {
                     request = Some(EditRequest {
                         span: block.clone(),
                         cell: false,
+                        label: label.clone(),
                     });
                 }
+            } else {
+                Self::render_fragment(
+                    ui,
+                    width,
+                    &mut self.cache,
+                    &self.rendered[block.clone()],
+                    &self.references,
+                );
             }
             start = block.end;
         }

@@ -8,6 +8,7 @@ mod plugins;
 mod preview;
 mod preview_edit;
 mod settings;
+mod table_editor;
 mod tables;
 mod theme;
 mod workspaces;
@@ -133,6 +134,8 @@ struct Editor {
     pages_visible: bool,
     preview: Preview,
     plugins: plugins::Plugins,
+    table_editor: table_editor::TableEditor,
+    raw_tables: bool,
     split: f32,
     preview_on_left: bool,
     editor_out: bool,
@@ -164,6 +167,8 @@ impl Editor {
             pages_visible: true,
             preview: Preview::default(),
             plugins: plugins::Plugins::new(),
+            table_editor: table_editor::TableEditor::default(),
+            raw_tables: false,
             split: 0.49,
             preview_on_left: false,
             editor_out: false,
@@ -266,6 +271,7 @@ impl Editor {
         self.active = None;
         self.filter.clear();
         self.preview = Preview::default();
+        self.table_editor = table_editor::TableEditor::default();
         self.notice = None;
     }
 
@@ -833,6 +839,7 @@ impl Editor {
                                 .get_mut(path)
                                 .expect("selected page is loaded");
                             if edit_history::controls(ui, editor_id, &mut doc.text) {
+                                self.table_editor.reset_interaction();
                                 ui.ctx().request_repaint_of(ViewportId::ROOT);
                                 ui.ctx().request_repaint_of(Pane::Preview.viewport());
                             }
@@ -845,6 +852,18 @@ impl Editor {
                         {
                             self.pop_out(pane, !detached);
                             ui.ctx().request_repaint_of(ViewportId::ROOT);
+                        }
+                        if matches!(pane, Pane::Editor)
+                            && self.active.is_some()
+                            && ui
+                                .selectable_label(self.raw_tables, "Raw Markdown")
+                                .on_hover_text(
+                                    "Switch between editable table grids and raw Markdown",
+                                )
+                                .clicked()
+                        {
+                            self.raw_tables = !self.raw_tables;
+                            self.table_editor.reset_interaction();
                         }
                         if detached
                             && matches!(pane, Pane::Editor)
@@ -890,7 +909,6 @@ impl Editor {
             return;
         };
         if matches!(pane, Pane::Editor) {
-            let colours = self.plugins.markdown_colours();
             let document = self
                 .documents
                 .get_mut(&path)
@@ -902,22 +920,13 @@ impl Editor {
                         .id_salt(("edit-scroll", &path))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            let size = ui.available_size();
-                            let mut edit = TextEdit::multiline(&mut document.text)
-                                .code_editor()
-                                .margin(Margin::symmetric(14, 11))
-                                .frame(false)
-                                .id(Id::new(("document-editor", &path)))
-                                .desired_width(f32::INFINITY)
-                                .min_size(size);
-                            let mut highlighter = highlight::layout;
-                            if colours {
-                                edit = edit.layouter(&mut highlighter);
-                            }
-                            let mut output = edit.show(ui);
-                            let formatted =
-                                formatting::selection_menu(ui, &mut output, &mut document.text);
-                            if output.response.changed() || formatted {
+                            if self.table_editor.show(
+                                ui,
+                                Id::new(("document-editor", &path)),
+                                &mut document.text,
+                                self.plugins.palette(),
+                                self.raw_tables,
+                            ) {
                                 ui.ctx().request_repaint_of(ViewportId::ROOT);
                                 ui.ctx().request_repaint_of(Pane::Preview.viewport());
                             }
@@ -937,7 +946,7 @@ impl Editor {
                             .directory(),
                         &path,
                         &document.text,
-                        self.plugins.preview_editing(),
+                        self.plugins.preview_actions(),
                     ) {
                         Some(preview::Action::Open(link)) => {
                             self.follow_link(ui.ctx(), &path, link)
@@ -1129,10 +1138,27 @@ impl eframe::App for Editor {
         if self.preview_out {
             self.detached(ctx, Pane::Preview);
         }
-        if self.pending.is_none() && self.plugins.show(ctx) {
-            ctx.request_repaint();
-            ctx.request_repaint_of(Pane::Editor.viewport());
-            ctx.request_repaint_of(Pane::Preview.viewport());
+        if self.pending.is_none() {
+            let result = self.plugins.show(ctx, self.active.is_some());
+            let inserted = if let Some(text) = result.insertion
+                && let Some(path) = self.active.as_ref()
+                && let Some(document) = self.documents.get_mut(path)
+            {
+                let id = Id::new(("document-editor", path));
+                preview_edit::Patch::insert(ctx, id, &document.text, text).apply(
+                    ctx,
+                    id,
+                    &mut document.text,
+                );
+                true
+            } else {
+                false
+            };
+            if result.changed || inserted {
+                ctx.request_repaint();
+                ctx.request_repaint_of(Pane::Editor.viewport());
+                ctx.request_repaint_of(Pane::Preview.viewport());
+            }
         }
         self.close_dialog(ctx);
     }
