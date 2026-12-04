@@ -43,6 +43,10 @@ pub struct Preview {
 }
 
 impl Preview {
+    pub fn has_pending_changes(&self) -> bool {
+        self.edit.as_ref().is_some_and(PreviewEdit::is_dirty)
+    }
+
     pub fn go_to(&mut self, anchor: Option<String>) {
         self.anchor = anchor;
         self.jump = true;

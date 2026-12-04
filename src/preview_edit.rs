@@ -57,6 +57,10 @@ impl PreviewEdit {
         })
     }
 
+    pub fn is_dirty(&self) -> bool {
+        self.original[self.span.clone()] != self.text
+    }
+
     pub fn show(&mut self, ctx: &Context, path: &Path, source: &str) -> (bool, Option<Patch>) {
         let same_page = self.path == path;
         let can_apply = same_page && source == self.original;

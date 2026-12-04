@@ -1,5 +1,5 @@
 [package]
-name = "margin"
+name = "meccha-kami"
 version = "0.1.0"
 edition = "2024"
 description = "A native Markdown editor with a detachable live preview"
@@ -12,3 +12,6 @@ pulldown-cmark = { version = "0.13", default-features = false }
 rfd = "0.15"
 tempfile = "3"
 url = "2"
+
+[build-dependencies]
+winresource = "0.1.34"
