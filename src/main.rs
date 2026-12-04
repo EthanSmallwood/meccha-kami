@@ -64,9 +64,14 @@ fn main() {
         APP_NAME,
         options,
         Box::new(|cc| {
+            let import = settings::import_legacy();
             theme::configure(&cc.egui_ctx);
             configure_brand_font(&cc.egui_ctx);
-            Ok(Box::new(Editor::new(initial, &cc.egui_ctx, icon)))
+            let mut editor = Editor::new(initial, &cc.egui_ctx, icon);
+            if let Err(error) = import {
+                editor.error(format!("Could not import settings from Margin. {error}"));
+            }
+            Ok(Box::new(editor))
         }),
     ) {
         rfd::MessageDialog::new()

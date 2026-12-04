@@ -1,6 +1,6 @@
 [package]
 name = "meccha-kami"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "A native Markdown editor with a detachable live preview"
 

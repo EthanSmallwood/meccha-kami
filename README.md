@@ -1,10 +1,10 @@
 # meccha kami / めっちゃ紙
 
-**meccha kami** is a Rust desktop editor for local Markdown files. Use **File → Open folder** to browse a collection or **File → Open file** to work on a single Markdown document. The executable also accepts a folder or Markdown file as its first argument. On Windows, an optional `startup-folder` file in `%LOCALAPPDATA%\Margin` supplies the first workspace before any Quick Resume history exists.
+**meccha kami** is a Rust desktop editor for local Markdown files. Use **File → Open folder** to browse a collection or **File → Open file** to work on a single Markdown document. The executable also accepts a folder or Markdown file as its first argument. On Windows, an optional `startup-folder` file in `%LOCALAPPDATA%\meccha kami` supplies the first workspace before any Quick Resume history exists.
 
 ## Install on Windows
 
-Run `meccha-kami-setup.exe` on 64-bit Windows. Setup installs for the current user without administrator rights and adds **meccha kami** to the Start menu. Close the app before running Setup again to update it. To remove it, use **Settings → Apps → Installed apps**. Uninstalling preserves your Markdown files and settings.
+Run `meccha-kami-setup.exe` on 64-bit Windows. Setup installs to `%LOCALAPPDATA%\Programs\meccha kami` for the current user without administrator rights and adds **meccha kami** to the Start menu. Close the app before running Setup again to update it. To remove it, use **Settings → Apps → Installed apps**. Uninstalling preserves your Markdown files and settings.
 
 ## Using the editor
 
@@ -47,4 +47,6 @@ Setup is written to `meccha-kami-setup.exe` in the repository root. If the relea
 
 ## Settings and font license
 
-The app retains the previous `%LOCALAPPDATA%\Margin` settings folder so existing themes, plugin subscriptions and startup settings carry over. The Japanese wordmark uses a renamed five-glyph subset of Noto Sans JP under the [SIL Open Font License](assets/noto-sans-jp-OFL.txt).
+Starting in v0.1.1, preferences and Quick Resume history are stored in `%LOCALAPPDATA%\meccha kami`. The first launch after upgrading imports theme, plugin subscriptions, Quick Resume history and startup settings from the old `%LOCALAPPDATA%\Margin` folder. Existing settings in `meccha kami` take precedence. The old folder is kept as a backup.
+
+The Japanese wordmark uses a renamed five-glyph subset of Noto Sans JP under the [SIL Open Font License](assets/noto-sans-jp-OFL.txt).
